@@ -2305,7 +2305,7 @@
 
     <!-- Firma aggiunta -->
     <div class="footer-signature no-print">
-        Powered by Vibe Coding © 2025 - Fabio Rizzotto edition &nbsp;·&nbsp; v3.2.0
+        Powered by Vibe Coding © 2025 - Fabio Rizzotto edition &nbsp;·&nbsp; v3.2.1
     </div>
     
     <!-- Pulsante di chiusura dell'app -->
@@ -3492,6 +3492,7 @@ function calculateAveragesForScrutinio() {
         
         // Save school info
         function saveSchoolInfo() {
+            const annoPrima = normalizzaAnnoScolastico(schoolInfo.annoScolastico);
             // Get values
             schoolInfo.istituto = document.getElementById('istituto').value.trim();
             schoolInfo.classe = document.getElementById('classe').value.trim();
@@ -3512,6 +3513,16 @@ function calculateAveragesForScrutinio() {
             
             // Save to localStorage
             store.set('schoolInfo', JSON.stringify(schoolInfo));
+
+            // Anno cambiato: file e cartella Drive dell'anno precedente non vanno più usati
+            if (annoPrima !== normalizzaAnnoScolastico(schoolInfo.annoScolastico)) {
+                window._annoMancanteAvvisato = false;
+                if (typeof driveState !== 'undefined') {
+                    driveState.fileId = null;
+                    driveState.yearFolderId = null;
+                    if (typeof saveDriveState === 'function') saveDriveState();
+                }
+            }
             
             // Hide modal
             document.getElementById('school-info-modal').style.display = 'none';
@@ -6209,6 +6220,7 @@ function calculateAveragesForScrutinio() {
 
     // ── Aggiorna pulsante Drive nell'header ───────────────────────────────
     function updateDriveButton(state) {
+        window._driveBusy = (state === 'syncing');  // letto dal reload del service worker
         const btn   = document.getElementById('drive-btn');
         const label = document.getElementById('drive-btn-label');
         if (!btn) return;
@@ -6297,7 +6309,8 @@ function calculateAveragesForScrutinio() {
 
             // Ricalcola SEMPRE cartella e file (evita ID stale se l'utente ha cancellato il file)
             driveState.folderId     = await findOrCreateDriveFolder();
-            const anno = normalizzaAnnoScolastico(schoolInfo.annoScolastico) || 'Anno-non-impostato';
+            const anno = normalizzaAnnoScolastico(schoolInfo.annoScolastico);
+            if (!anno) { avvisaAnnoMancante(); throw new Error("Imposta l'Anno Scolastico nelle Impostazioni, poi ricollega Drive."); }
             driveState.yearFolderId = await findOrCreateYearFolder(anno);
             driveState.fileId       = await findDriveFile();
 
@@ -6383,15 +6396,12 @@ function calculateAveragesForScrutinio() {
 
     // ── Trova il file dati cercando in tutto il Drive dell'app ───────────
     //    (scope drive.file: vede solo i file creati da questa app — nessun rischio cross-user)
+    //    Limitata alla cartella dell'anno corrente: cercare in tutto il Drive per nome
+    //    ritrovava il file dell'anno scorso e ci scriveva sopra le verifiche nuove.
     async function findDriveFile() {
-        const q = encodeURIComponent(`name='${DRIVE_FILE_NAME}' and trashed=false`);
-        const resp = await driveApiFetch(
-            `https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime%20desc`
-        );
-        if (resp.files && resp.files.length > 0) return resp.files[0].id;
-        return null;
+        if (!driveState.yearFolderId) return null;
+        return await findDriveFileInFolder(driveState.yearFolderId);
     }
-
     async function findDriveFileInFolder(folderId) {
         const q = encodeURIComponent(`name='${DRIVE_FILE_NAME}' and '${folderId}' in parents and trashed=false`);
         const resp = await driveApiFetch(
@@ -6403,24 +6413,65 @@ function calculateAveragesForScrutinio() {
 
     // Flag runtime (NON in driveState: non deve essere serializzato in localStorage)
     let _driveVerifiedThisSession = false;
+    let _driveEvalCount  = null;   // n. valutazioni noto sul file Drive (null = da verificare)
+    let _backupDriveFatto = false; // una copia di sicurezza del file per sessione
+
+    // ── Protezione del file esistente prima di sovrascriverlo ─────────────
+    //  1. una volta per sessione copia il file attuale (sul Drive dell'istituto,
+    //     nella stessa cartella anno) come valutazione_dati_BACKUP_<data>.json
+    //  2. se le valutazioni da scrivere sono MENO di quelle già presenti sul
+    //     file, si ferma e chiede conferma (mai sovrascrivere con meno dati in silenzio)
+    async function proteggiFileEsistente() {
+        if (!driveState.fileId) return;
+        if (_driveEvalCount !== null && evaluations.length >= _driveEvalCount && _backupDriveFatto) return;
+        let n = null;
+        try {
+            const r = await fetch(`https://www.googleapis.com/drive/v3/files/${driveState.fileId}?alt=media`,
+                { headers: { Authorization: 'Bearer ' + driveState.accessToken } });
+            if (r.status === 401 || r.status === 403) throw new Error('Lettura Drive fallita ' + r.status);
+            if (r.ok) { const d = await r.json(); n = Array.isArray(d.evaluations) ? d.evaluations.length : 0; }
+        } catch(e) { if (/\b(401|403)\b/.test(e.message || '')) throw e; }
+        let copiaOk = false;
+        if (n !== null && n > 0 && !_backupDriveFatto) {
+            try {
+                const t = new Date().toISOString().slice(0, 16).replace(/[-:]/g, '').replace('T', '_');
+                await driveApiFetch(`https://www.googleapis.com/drive/v3/files/${driveState.fileId}/copy`, 'POST',
+                    { name: 'valutazione_dati_BACKUP_' + t + '.json', parents: [driveState.yearFolderId || driveState.folderId] });
+                _backupDriveFatto = true; copiaOk = true;
+            } catch(e) { console.warn('Copia di sicurezza Drive non riuscita:', e.message); }
+        }
+        if (n !== null && evaluations.length < n) {
+            const ok = confirm('⚠️ ATTENZIONE: sul Drive esiste un file con ' + n + ' valutazioni, ma qui ce ne sono solo ' +
+                evaluations.length + '.' + String.fromCharCode(10) + String.fromCharCode(10) +
+                'Salvando, il file sul Drive verrebbe sostituito con MENO dati.' + String.fromCharCode(10) +
+                (copiaOk ? 'Una copia di sicurezza del file attuale è stata salvata nella stessa cartella.' : 'Non è stata fatta nessuna copia di sicurezza.') +
+                String.fromCharCode(10) + String.fromCharCode(10) +
+                'OK = sostituisci comunque (es. hai eliminato una verifica volontariamente).' + String.fromCharCode(10) +
+                'Annulla = NON salvare, i dati sul Drive restano come sono.');
+            if (!ok) throw new Error('SCRITTURA_ANNULLATA');
+        }
+    }
 
     // ── Verifica fileId ad ogni avvio e lo corregge se stale ─────────────
     async function runMigrationIfNeeded() {
         if (!driveState.enabled || !driveState.accessToken) return;
         if (_driveVerifiedThisSession) return;
+        if (!normalizzaAnnoScolastico(schoolInfo.annoScolastico)) { avvisaAnnoMancante(); return; }
         _driveVerifiedThisSession = true;
         try {
             if (!driveState.folderId) driveState.folderId = await findOrCreateDriveFolder();
-            const anno = normalizzaAnnoScolastico(schoolInfo.annoScolastico) || 'Anno-non-impostato';
+            const anno = normalizzaAnnoScolastico(schoolInfo.annoScolastico);
             driveState.yearFolderId = await findOrCreateYearFolder(anno);
 
             // 1. Verifica che il fileId salvato sia ancora valido (non cancellato)
             if (driveState.fileId) {
                 try {
                     const check = await driveApiFetch(
-                        `https://www.googleapis.com/drive/v3/files/${driveState.fileId}?fields=id,trashed`
+                        `https://www.googleapis.com/drive/v3/files/${driveState.fileId}?fields=id,trashed,parents`
                     );
                     if (check.trashed) driveState.fileId = null;
+                    // File di un altro anno (o fuori dalla cartella dell'anno corrente): non scriverci sopra
+                    else if (Array.isArray(check.parents) && !check.parents.includes(driveState.yearFolderId)) driveState.fileId = null;
                     // altrimenti fileId è valido → lo teniamo
                 } catch(e) {
                     driveState.fileId = null;  // file cancellato o inaccessibile
@@ -6455,6 +6506,7 @@ function calculateAveragesForScrutinio() {
                     return;
                 }
                 evaluations    = data.evaluations;
+                _driveEvalCount = evaluations.length;
                 if (data.schoolInfo)      schoolInfo     = data.schoolInfo;
                 if (data.averageWeights)  averageWeights = data.averageWeights;
                 if (data.studentAverages) studentAverages= data.studentAverages;
@@ -6507,6 +6559,9 @@ function calculateAveragesForScrutinio() {
     async function syncToDrive() {
         if (!driveState.enabled) return;
 
+        // Senza anno scolastico non si scrive: niente cartella "Anno-non-impostato"
+        if (!normalizzaAnnoScolastico(schoolInfo.annoScolastico)) { avvisaAnnoMancante(); return; }
+
         // Token mancante o in scadenza: rinnova PRIMA di scrivere, non dopo
         // aver fallito. Se il rinnovo non riesce, l'utente deve saperlo:
         // uscire in silenzio significa lasciarla lavorare a vuoto per un'ora.
@@ -6524,10 +6579,12 @@ function calculateAveragesForScrutinio() {
         const scrivi = async () => {
             if (!driveState.folderId) driveState.folderId = await findOrCreateDriveFolder();
             if (!driveState.yearFolderId) {
-                const anno = normalizzaAnnoScolastico(schoolInfo.annoScolastico) || 'Anno-non-impostato';
+                const anno = normalizzaAnnoScolastico(schoolInfo.annoScolastico);
                 driveState.yearFolderId = await findOrCreateYearFolder(anno);
             }
             if (!driveState.fileId) driveState.fileId = await findDriveFile();
+
+            await proteggiFileEsistente();
 
             const boundary = 'valprim_' + Date.now();
             let body = '';
@@ -6558,6 +6615,7 @@ function calculateAveragesForScrutinio() {
             if (!resp.ok) throw new Error('Scrittura Drive fallita (' + resp.status + ')');
             const result = await resp.json();
             if (!driveState.fileId) driveState.fileId = result.id;
+            _driveEvalCount = evaluations.length;
         };
 
         try {
@@ -6587,6 +6645,19 @@ function calculateAveragesForScrutinio() {
         updateDriveButton('error');
         const barra = document.getElementById('barra-non-salvato');
         if (barra) barra.style.display = 'flex';
+    }
+
+    // Anno scolastico mancante: nessuna scrittura su Drive, si chiede di impostarlo
+    function avvisaAnnoMancante() {
+        updateDriveButton('error');
+        const barra = document.getElementById('barra-non-salvato');
+        if (barra) barra.style.display = 'flex';
+        const modal = document.getElementById('school-info-modal');
+        if (modal) modal.style.display = 'flex';
+        if (!window._annoMancanteAvvisato) {
+            window._annoMancanteAvvisato = true;
+            alert("⚠️ Imposta l'Anno Scolastico (es. 2026/27) nelle Impostazioni.\n\nFinché non è impostato, nulla viene salvato su Drive.");
+        }
     }
 
     function salvataggioRiuscito() {
@@ -6955,8 +7026,19 @@ if ('serviceWorker' in navigator) {
       .catch(function(err) {
         console.log('ServiceWorker registrazione fallita:', err);
       });
+    // Ricarica solo se c'era già un SW (aggiornamento), mai alla prima installazione
+    // e mai mentre un salvataggio/accesso a Drive è in corso.
+    var _haveController = !!navigator.serviceWorker.controller;
+    var _reloading = false;
     navigator.serviceWorker.addEventListener('controllerchange', function() {
-      window.location.reload();
+      if (!_haveController || _reloading) return;
+      var tenta = function() {
+        var busy = window._driveBusy;
+        if (busy) { setTimeout(tenta, 2000); return; }
+        _reloading = true;
+        window.location.reload();
+      };
+      tenta();
     });
   });
 }
